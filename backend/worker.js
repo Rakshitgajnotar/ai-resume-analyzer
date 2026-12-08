@@ -41,11 +41,15 @@ const worker = new Worker('resume-analysis', async (job) => {
   const { analysisId } = job.data;
   console.log(`Processing job for analysis ${analysisId}`);
   
-  const analysis = await Analysis.findById(analysisId);
-  if (!analysis) throw new Error('Analysis not found');
-
-  analysis.status = 'processing';
-  await analysis.save();
+  const analysis = await Analysis.findOneAndUpdate(
+    { _id: analysisId, status: 'pending' },
+    { status: 'processing' },
+    { new: true }
+  );
+  if (!analysis) {
+    console.log(`Analysis ${analysisId} already claimed or not found; skipping.`);
+    return;
+  }
 
   try {
     // Text was already extracted during upload — no need to download PDF

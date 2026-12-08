@@ -100,31 +100,73 @@ function generateFallbackAnalysis(resumeText, jobDescription) {
   };
 }
 
-async function analyzeResume(resumeText, jobDescription) {
-  const userPrompt = `TARGET JOB DESCRIPTION / ROLE:\n"""\n${jobDescription}\n"""\n\nCANDIDATE RESUME TEXT:\n"""\n${resumeText}\n"""`;
+const MODELS_TO_TRY = [
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-3.5-flash',
+  'gemini-3.6-flash',
+  'gemini-3.7-flash',
+];
 
-  const modelsToTry = ['gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-3.7-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest'];
+const GEMINI_TIMEOUT_MS = 12000;
 
-  for (const modelName of modelsToTry) {
+/**
+ * Try active Gemini models in priority order with a per-model abort timeout
+ * so congested or stalled models fail fast to the next option.
+ */
+async function callGeminiWithFallback({ contents, config = {}, label = 'Gemini' }) {
+  for (const modelName of MODELS_TO_TRY) {
     try {
       const response = await ai.models.generateContent({
         model: modelName,
-        contents: userPrompt,
+        contents,
         config: {
-          systemInstruction: SYSTEM_PROMPT,
-          responseMimeType: 'application/json'
-        }
+          ...config,
+          abortSignal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+        },
       });
 
-      let rawText = response.text;
-      if (rawText) {
-        if (rawText.startsWith('```json')) {
-          rawText = rawText.replace(/^```json\n?/, '').replace(/\n?```$/, '');
-        }
-        return JSON.parse(rawText);
+      if (response && response.text) {
+        return response.text;
       }
     } catch (err) {
-      console.warn(`Gemini model ${modelName} call missed (${err.message}). Trying next fallback...`);
+      if (err.status === 429 || err.message?.includes('quota') || err.message?.includes('RESOURCE_EXHAUSTED')) {
+        console.error(`[${label} Quota Exhausted] Model ${modelName}:`, err.message);
+      } else {
+        console.warn(`${label} model ${modelName} call missed (${err.message}). Trying next fallback...`);
+      }
+    }
+  }
+  return null;
+}
+
+function parseJsonResponse(rawText) {
+  let cleaned = rawText.trim();
+  if (cleaned.startsWith('```json')) {
+    cleaned = cleaned.replace(/^```json\n?/, '').replace(/\n?```$/, '');
+  } else if (cleaned.startsWith('```')) {
+    cleaned = cleaned.replace(/^```\n?/, '').replace(/\n?```$/, '');
+  }
+  return JSON.parse(cleaned);
+}
+
+async function analyzeResume(resumeText, jobDescription) {
+  const userPrompt = `TARGET JOB DESCRIPTION / ROLE:\n"""\n${jobDescription}\n"""\n\nCANDIDATE RESUME TEXT:\n"""\n${resumeText}\n"""`;
+
+  const rawText = await callGeminiWithFallback({
+    contents: userPrompt,
+    config: {
+      systemInstruction: SYSTEM_PROMPT,
+      responseMimeType: 'application/json',
+    },
+    label: 'Gemini',
+  });
+
+  if (rawText) {
+    try {
+      return parseJsonResponse(rawText);
+    } catch (parseErr) {
+      console.warn('Gemini JSON parse failed, using fallback ATS engine:', parseErr.message);
     }
   }
 
@@ -169,28 +211,14 @@ CONVERSATION RULES:
 
   const prompt = `${historyPrompt}\nUSER QUESTION:\n${userMessage}\n\nProvide a helpful, precise answer as ProfileIQ AI:`;
 
-  const modelsToTry = ['gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-3.7-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest'];
+  const rawText = await callGeminiWithFallback({
+    contents: prompt,
+    config: { systemInstruction },
+    label: 'Gemini chat',
+  });
 
-  for (const modelName of modelsToTry) {
-    try {
-      const response = await ai.models.generateContent({
-        model: modelName,
-        contents: prompt,
-        config: {
-          systemInstruction: systemInstruction,
-        }
-      });
-
-      if (response && response.text) {
-        return { text: response.text.trim(), isFallback: false };
-      }
-    } catch (err) {
-      if (err.status === 429 || err.message?.includes('quota') || err.message?.includes('RESOURCE_EXHAUSTED')) {
-        console.error(`[Gemini API Quota Exhausted] Model ${modelName}:`, err.message);
-      } else {
-        console.warn(`Gemini chat model ${modelName} call missed (${err.message}). Trying next fallback...`);
-      }
-    }
+  if (rawText) {
+    return { text: rawText.trim(), isFallback: false };
   }
 
   // Intelligent Context-Aware Fallback Responder
@@ -365,27 +393,17 @@ Generate 3 distinct high-impact ATS bullet point rewrites responding in JSON for
   ]
 }`;
 
-  const modelsToTry = ['gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-3.7-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest'];
+  const rawText = await callGeminiWithFallback({
+    contents: prompt,
+    config: { responseMimeType: 'application/json' },
+    label: 'Bullet optimizer',
+  });
 
-  for (const modelName of modelsToTry) {
+  if (rawText) {
     try {
-      const response = await ai.models.generateContent({
-        model: modelName,
-        contents: prompt,
-        config: {
-          responseMimeType: 'application/json'
-        }
-      });
-
-      if (response && response.text) {
-        let rawText = response.text;
-        if (rawText.startsWith('```json')) {
-          rawText = rawText.replace(/^```json\n?/, '').replace(/\n?```$/, '');
-        }
-        return JSON.parse(rawText);
-      }
-    } catch (err) {
-      console.warn(`Bullet optimizer model ${modelName} call failed (${err.message}). Trying fallback...`);
+      return parseJsonResponse(rawText);
+    } catch (parseErr) {
+      console.warn('Bullet optimizer JSON parse failed, using fallback:', parseErr.message);
     }
   }
 

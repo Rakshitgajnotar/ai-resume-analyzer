@@ -28,9 +28,17 @@ if (process.env.REDIS_URL) {
   queue = new Queue('resume-analysis', { connection });
 }
 
-// Background processor helper to guarantee analyses finish in 1s even if Redis worker process is separate
+// Background processor helper to guarantee analyses finish even if Redis worker process is separate
 async function processAnalysisInBackground(analysisId, resumeText, jobDescription) {
   try {
+    // Atomically claim the job only if it is still pending (avoids duplicate Gemini calls when worker.js is active)
+    const claimed = await Analysis.findOneAndUpdate(
+      { _id: analysisId, status: 'pending' },
+      { status: 'processing' },
+      { new: true }
+    );
+    if (!claimed) return;
+
     const aiResult = await analyzeResume(resumeText, jobDescription);
     await Analysis.findByIdAndUpdate(analysisId, {
       result: aiResult,
@@ -83,19 +91,26 @@ router.post('/', auth, apiLimiter, checkQuota, upload.single('resume'), async (r
 
     await analysis.save();
 
-    // Add job to BullMQ
-    try {
-      const job = await queue.add('analyze', { analysisId: analysis._id.toString() });
-      analysis.jobId = job.id;
-      await analysis.save();
-    } catch (qErr) {
-      // Fallback
+    // Add job to BullMQ with a short timeout so an unreachable Redis never blocks the upload request
+    let queued = false;
+    if (queue) {
+      try {
+        const job = await Promise.race([
+          queue.add('analyze', { analysisId: analysis._id.toString() }),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Redis queue timeout')), 3000))
+        ]);
+        analysis.jobId = job.id;
+        await analysis.save();
+        queued = true;
+      } catch (qErr) {
+        console.warn('BullMQ enqueue skipped/timed out, using in-process fallback:', qErr.message);
+      }
     }
 
-    // Trigger immediate background resolution (guarantees completion within 1 second)
+    // Fallback in-process execution if no standalone worker claims the pending job
     setTimeout(() => {
       processAnalysisInBackground(analysis._id.toString(), extractedText, jobDescription);
-    }, 100);
+    }, queued ? 1500 : 100);
 
     // Increment usage quota atomically
     if (req.userModel) {
